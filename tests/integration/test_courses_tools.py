@@ -616,13 +616,15 @@ async def test_upload_course_base64_too_large(
     "activity_type,type_id",
     [
         ("running", 1),
-        ("cycling", 2),
+        ("cycling", 10),
         ("hiking", 3),
-        ("walking", 9),
+        ("walking", 3),
         ("mountain_biking", 5),
         ("trail_running", 6),
+        ("obstacle_run", 154),
         ("road_biking", 10),
         ("gravel_cycling", 143),
+        ("other", 4),
     ],
 )
 async def test_upload_course_posts_garmin_activity_type_id(
