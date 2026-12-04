@@ -343,6 +343,264 @@ async def test_get_activity_fit_messages_rejects_unbounded_message_limit(
     assert data["error"] == "message_limit must be between 1 and 5000"
 
 
+def _make_run_records():
+    """Records shaped like a fenix 8 + HRM 600 treadmill run (2026-10-26).
+
+    The strap HR (unknown_144) drops out on the third record, and record field
+    108 (respiration x100) is unknown to fitparse's bundled profile.
+    """
+    rows = [
+        ("2026-10-26T13:41:50", 151, 3412, 151, 0.0),
+        ("2026-10-26T13:41:51", 152, 3398, 152, None),
+        ("2026-10-26T13:41:52", 152, None, None, None),
+    ]
+    return [
+        _make_generic_fit_message(
+            "record",
+            [
+                (253, "timestamp", datetime.datetime.fromisoformat(ts), None),
+                (3, "heart_rate", hr, "bpm"),
+                (108, "unknown_108", resp, None),
+                (144, "unknown_144", strap, None),
+                (39, "vertical_oscillation", vo, "mm"),
+            ],
+        )
+        for ts, hr, resp, strap, vo in rows
+    ]
+
+
+async def _call_fit_messages(app, messages, args):
+    with patch("garmin_mcp.activity_analysis.fitparse") as mock_fp:
+        mock_fp.FitFile.return_value = _mock_fitfile(messages)
+        result = await app.call_tool(
+            "get_activity_fit_messages", {"activity_id": ACTIVITY_ID, **args}
+        )
+    return result[0][0].text
+
+
+@pytest.mark.asyncio
+async def test_get_activity_fit_messages_names_record_respiration_field(
+    app_with_activity_analysis, mock_garmin_client
+):
+    """Record field 108 is decoded with the current FIT SDK profile."""
+    mock_garmin_client.download_activity.return_value = b"\x00" * 20
+
+    text = await _call_fit_messages(
+        app_with_activity_analysis,
+        _make_run_records()[:1],
+        {"message_types": ["record"], "include_records": True},
+    )
+
+    fields = json.loads(text)["messages"][0]["fields"]
+    respiration = next(f for f in fields if f["definition_number"] == 108)
+    assert respiration["name"] == "enhanced_respiration_rate"
+    assert respiration["value"] == 34.12
+    assert respiration["units"] == "Breaths/min"
+    assert next(f for f in fields if f["definition_number"] == 144)["name"] == (
+        "unknown_144"
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_activity_fit_messages_compact_selected_fields(
+    app_with_activity_analysis, mock_garmin_client
+):
+    """Compact output keeps requested fields plus timestamp and drops nulls."""
+    mock_garmin_client.download_activity.return_value = b"\x00" * 20
+
+    text = await _call_fit_messages(
+        app_with_activity_analysis,
+        _make_run_records(),
+        {
+            "message_types": ["record"],
+            "include_records": True,
+            "fields": ["heart_rate", "unknown_108", "unknown_144"],
+            "output_format": "compact",
+        },
+    )
+
+    assert "\n" not in text
+    data = json.loads(text)
+    assert data["format"] == "compact"
+    assert data["units"] == {
+        "record": {"heart_rate": "bpm", "enhanced_respiration_rate": "Breaths/min"}
+    }
+    assert [m["fields"] for m in data["messages"]] == [
+        {
+            "timestamp": "2026-10-26T13:41:50",
+            "heart_rate": 151,
+            "enhanced_respiration_rate": 34.12,
+            "unknown_144": 151,
+        },
+        {
+            "timestamp": "2026-10-26T13:41:51",
+            "heart_rate": 152,
+            "enhanced_respiration_rate": 33.98,
+            "unknown_144": 152,
+        },
+        {"timestamp": "2026-10-26T13:41:52", "heart_rate": 152},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_activity_fit_messages_columnar_pads_missing_values(
+    app_with_activity_analysis, mock_garmin_client
+):
+    """Columnar output keeps every column aligned with message_index."""
+    mock_garmin_client.download_activity.return_value = b"\x00" * 20
+
+    text = await _call_fit_messages(
+        app_with_activity_analysis,
+        _make_run_records(),
+        {
+            "message_types": ["record"],
+            "include_records": True,
+            "output_format": "columnar",
+        },
+    )
+
+    data = json.loads(text)
+    assert "messages" not in data
+    assert data["columns"] == {
+        "record": {
+            "message_index": [0, 1, 2],
+            "timestamp": [
+                "2026-10-26T13:41:50",
+                "2026-10-26T13:41:51",
+                "2026-10-26T13:41:52",
+            ],
+            "heart_rate": [151, 152, 152],
+            "enhanced_respiration_rate": [34.12, 33.98, None],
+            "unknown_144": [151, 152, None],
+            "vertical_oscillation": [0.0, None, None],
+        }
+    }
+    assert data["units"]["record"]["vertical_oscillation"] == "mm"
+
+
+@pytest.mark.asyncio
+async def test_get_activity_fit_messages_columnar_keeps_lap_message_index_field(
+    app_with_activity_analysis, mock_garmin_client
+):
+    """A lap's FIT message_index field does not corrupt the position column."""
+    mock_garmin_client.download_activity.return_value = b"\x00" * 20
+    laps = [
+        _make_generic_fit_message(
+            "lap",
+            [(254, "message_index", index, None), (7, "total_elapsed_time", 60.0, "s")],
+        )
+        for index in range(2)
+    ]
+
+    text = await _call_fit_messages(
+        app_with_activity_analysis,
+        [_make_generic_fit_message("session", [(5, "sport", "running", None)])] + laps,
+        {"message_types": ["lap"], "output_format": "columnar"},
+    )
+
+    assert json.loads(text)["columns"]["lap"] == {
+        "message_index": [1, 2],
+        "message_index@254": [0, 1],
+        "total_elapsed_time": [60.0, 60.0],
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_activity_fit_messages_compact_keeps_duplicate_field_names(
+    app_with_activity_analysis, mock_garmin_client
+):
+    """A repeated field name does not overwrite the first decoded value."""
+    mock_garmin_client.download_activity.return_value = b"\x00" * 20
+    message = _make_generic_fit_message(
+        "device_info",
+        [(2, "manufacturer", "garmin", None), (2, "manufacturer", "garmin", None),
+         (27, "product", 4375, None), (28, "product", 3, None)],
+    )
+
+    text = await _call_fit_messages(
+        app_with_activity_analysis, [message], {"output_format": "compact"}
+    )
+
+    assert json.loads(text)["messages"][0]["fields"] == {
+        "manufacturer": "garmin",
+        "manufacturer@2": "garmin",
+        "product": 4375,
+        "product@28": 3,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_format", ["verbose", "compact", "columnar"])
+async def test_get_activity_fit_messages_caps_response_size(
+    app_with_activity_analysis, mock_garmin_client, output_format
+):
+    """An oversized page ends early with next_offset instead of overflowing."""
+    mock_garmin_client.download_activity.return_value = b"\x00" * 20
+    messages = [
+        _make_generic_fit_message(
+            "record",
+            [(253, "timestamp", index, None)]
+            + [(n, f"unknown_{n}", index * 1000 + n, None) for n in range(100, 140)],
+        )
+        for index in range(400)
+    ]
+    cap = 20_000
+
+    with patch.object(activity_analysis, "FIT_MESSAGES_MAX_RESPONSE_CHARS", cap):
+        text = await _call_fit_messages(
+            app_with_activity_analysis,
+            messages,
+            {
+                "message_types": ["record"],
+                "include_records": True,
+                "message_limit": 400,
+                "output_format": output_format,
+            },
+        )
+
+    assert len(text) <= cap
+    pagination = json.loads(text)["pagination"]
+    assert pagination["truncated_by_size"] is True
+    assert 1 <= pagination["returned_count"] < 400
+    assert pagination["next_offset"] == pagination["returned_count"]
+    assert pagination["limit"] == 400
+
+
+@pytest.mark.asyncio
+async def test_get_activity_fit_messages_returns_oversized_single_message(
+    app_with_activity_analysis, mock_garmin_client
+):
+    """A single message larger than the cap is still returned, never dropped."""
+    mock_garmin_client.download_activity.return_value = b"\x00" * 20
+    message = _make_generic_fit_message(
+        "unknown_233", [(n, f"unknown_{n}", n, None) for n in range(200)]
+    )
+
+    with patch.object(activity_analysis, "FIT_MESSAGES_MAX_RESPONSE_CHARS", 2_000):
+        text = await _call_fit_messages(
+            app_with_activity_analysis, [message, message],
+            {"message_types": ["unknown_233"]},
+        )
+
+    pagination = json.loads(text)["pagination"]
+    assert pagination["returned_count"] == 1
+    assert pagination["next_offset"] == 1
+    assert pagination["truncated_by_size"] is True
+
+
+@pytest.mark.asyncio
+async def test_get_activity_fit_messages_rejects_unknown_output_format(
+    app_with_activity_analysis, mock_garmin_client
+):
+    """output_format is validated before any download."""
+    with pytest.raises(Exception, match="Input should be 'verbose'"):
+        await app_with_activity_analysis.call_tool(
+            "get_activity_fit_messages",
+            {"activity_id": ACTIVITY_ID, "output_format": "csv"},
+        )
+    mock_garmin_client.download_activity.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_get_activity_fit_messages_omits_other_high_frequency_types_by_default(
     app_with_activity_analysis, mock_garmin_client
@@ -1188,6 +1446,55 @@ async def test_power_duration_curve_requests_matching_activities_before_limiting
         params={"start": "0", "limit": "2", "activityType": "cycling"},
     )
 
+@pytest.mark.parametrize(
+    "type_key,parent_id,requested",
+    [
+        ("virtual_run", 1, "running"),
+        ("ultra_run", 1, "running"),
+        ("obstacle_run", 1, "running"),
+        ("virtual_ride", 2, "cycling"),
+    ],
+)
+async def test_power_duration_curve_keeps_subtypes_by_parent_type_id(
+    app_with_activity_analysis, mock_garmin_client, type_key, parent_id, requested
+):
+    """Subtypes whose typeKey lacks the parent name still match via parentTypeId."""
+    mock_garmin_client.get_activities.return_value = [
+        {"activityId": 1, "startTimeLocal": "2024-06-01 08:00:00",
+         "activityType": {"typeKey": type_key, "parentTypeId": parent_id}},
+    ]
+    mock_garmin_client.download_activity.return_value = b"fit"
+
+    with patch("garmin_mcp.activity_analysis.fitparse") as mock_fp:
+        mock_fp.FitFile.side_effect = lambda _: _mock_power_fitfile(250)
+        result = await app_with_activity_analysis.call_tool(
+            "get_power_duration_curve", {"activity_type": requested}
+        )
+
+    text = result[0][0].text
+    assert "No " not in text, text
+    data = json.loads(text)
+    assert data["activities_analyzed"] == 1
+    assert data["season_bests"]["5s"]["watts"] == 250
+
+
+@pytest.mark.asyncio
+async def test_power_duration_curve_running_excludes_other_parent_ids(
+    app_with_activity_analysis, mock_garmin_client
+):
+    """A running request must not pull in a ride whose parentTypeId is 2."""
+    mock_garmin_client.get_activities.return_value = [
+        {"activityId": 2, "startTimeLocal": "2024-06-02 08:00:00",
+         "activityType": {"typeKey": "virtual_ride", "parentTypeId": 2}},
+    ]
+
+    result = await app_with_activity_analysis.call_tool(
+        "get_power_duration_curve", {"activity_type": "running"}
+    )
+
+    assert "No running activities found" in result[0][0].text
+    mock_garmin_client.download_activity.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # Climb detection + VAM (unit tests)
@@ -1338,6 +1645,53 @@ def test_temperature_stats_include_zero_power_and_skip_missing_samples():
     assert stats["avg_hr_hottest_third_bpm"] == 150
 
 
+def test_temperature_stats_weight_uneven_recording_by_time():
+    start = datetime.datetime(2026, 1, 1)
+    records = [{"timestamp": start, "temperature_c": 10, "heart_rate_bpm": 100, "power_w": 0}]
+    records += [{"timestamp": start + datetime.timedelta(seconds=i), "temperature_c": 30,
+                 "heart_rate_bpm": 150, "power_w": 300} for i in range(10, 20)]
+
+    stats = _compute_temperature_stats(records)
+
+    assert stats["avg_temp_c"] == 20
+    assert stats["avg_hr_coolest_third_bpm"] == 100
+    assert stats["avg_hr_hottest_third_bpm"] == 150
+    assert stats["avg_power_coolest_third_w"] == 0
+    assert stats["avg_power_hottest_third_w"] == 300
+
+
+def test_temperature_ties_at_boundaries_do_not_depend_on_record_order():
+    records = [{"temperature_c": 20, "heart_rate_bpm": hr, "power_w": power}
+               for hr, power in ((100, 0), (150, 300), (0, None))]
+    stats = _compute_temperature_stats(records)
+
+    assert stats == _compute_temperature_stats(list(reversed(records)))
+    assert stats["avg_hr_coolest_third_bpm"] == 125
+    assert stats["avg_hr_hottest_third_bpm"] == 125
+    assert stats["avg_power_coolest_third_w"] == 150
+    assert stats["avg_power_hottest_third_w"] == 150
+
+
+def test_temperature_third_can_cross_temperature_groups():
+    start = datetime.datetime(2026, 1, 1)
+    records = [{"timestamp": start, "temperature_c": 10, "heart_rate_bpm": 100}]
+    records += [{"timestamp": start + datetime.timedelta(seconds=i), "temperature_c": 30,
+                 "heart_rate_bpm": 150} for i in range(2, 9)]
+
+    stats = _compute_temperature_stats(records)
+
+    assert stats["avg_hr_coolest_third_bpm"] == 116.7
+    assert stats["avg_hr_hottest_third_bpm"] == 150
+
+
+def test_temperature_stats_zero_duration_samples_fall_back_to_equal_weights():
+    when = datetime.datetime(2026, 1, 1)
+    records = [{"timestamp": when, "temperature_c": 10},
+               {"timestamp": when, "temperature_c": 30}]
+    stats = _compute_temperature_stats(records)
+    assert stats["avg_temp_c"] == 20
+
+
 # ---------------------------------------------------------------------------
 # Grade analysis (unit tests)
 # ---------------------------------------------------------------------------
@@ -1424,6 +1778,34 @@ def test_detect_climbs_flat_tolerance_is_in_seconds():
     assert [c["duration_s"] for c in climbs] == [600, 600]
 
 
+def test_detect_climbs_ends_before_flat_with_missing_grade_samples():
+    climbing = [{"grade_pct": 5, "altitude_m": 100 + 10 * i} for i in range(12)]
+    flat = [{"grade_pct": grade, "altitude_m": 210} for grade in (0, None, 0, None, 0, None, 0)]
+    records = _records_every(10, climbing + flat)
+
+    climbs = _detect_climbs(records)
+
+    assert len(climbs) == 1
+    assert climbs[0]["end_time"] == records[11]["timestamp"]
+    assert climbs[0]["duration_s"] == 120
+    assert climbs[0]["elevation_gain_m"] == 110
+    assert climbs[0]["vam_m_per_hr"] == 3300
+
+
+def test_detect_climbs_resets_flat_boundary_after_short_dip():
+    climbing = [{"grade_pct": 5, "altitude_m": 100 + 10 * i} for i in range(12)]
+    dip = [{"grade_pct": 0, "altitude_m": 210}] * 2
+    resumed = [{"grade_pct": 5, "altitude_m": 220}]
+    flat = [{"grade_pct": 0, "altitude_m": 220}] * 4
+    records = _records_every(10, climbing + dip + resumed + flat)
+
+    climbs = _detect_climbs(records)
+
+    assert len(climbs) == 1
+    assert climbs[0]["end_time"] == records[14]["timestamp"]
+    assert climbs[0]["duration_s"] == 150
+
+
 def test_detect_climbs_speed_distance_uses_record_spacing():
     """Without an odometer, each speed sample covers its 3 s interval."""
     climbing = [
@@ -1432,6 +1814,43 @@ def test_detect_climbs_speed_distance_uses_record_spacing():
     ]
     climbs = _detect_climbs(_records_every(3, climbing))
     assert climbs[0]["distance_m"] == 6000
+
+
+def test_climb_averages_weight_uneven_samples_by_time():
+    from garmin_mcp.activity_analysis import _record_seconds, _summarize_climb
+
+    first = _records_every(10, [{"grade_pct": 4, "power_w": 100, "cadence_rpm": 60, "heart_rate_bpm": 100}])
+    later = _records_every(1, [{"grade_pct": 8, "power_w": 300, "cadence_rpm": 100, "heart_rate_bpm": 160}] * 10,
+                           start=_RIDE_START + datetime.timedelta(seconds=10))
+    records = first + later
+    climb = _summarize_climb(records, 0, len(records) - 1, _record_seconds(records))
+
+    assert climb["duration_s"] == 20
+    assert climb["avg_grade_pct"] == 6.0
+    assert climb["max_grade_pct"] == 8
+    assert climb["avg_power_w"] == 200
+    assert climb["avg_cadence_rpm"] == 80
+    assert climb["avg_hr_bpm"] == 130
+
+
+def test_climb_averages_handle_missing_zero_and_paused_samples():
+    from garmin_mcp.activity_analysis import _record_seconds, _summarize_climb
+
+    records = [
+        {"timestamp": _RIDE_START, "grade_pct": 4, "power_w": 0, "cadence_rpm": None},
+        {"timestamp": _RIDE_START + datetime.timedelta(seconds=10), "grade_pct": None, "power_w": None, "cadence_rpm": 90},
+        {"timestamp": _RIDE_START + datetime.timedelta(seconds=40), "grade_pct": 10, "power_w": 200, "cadence_rpm": 0},
+        {"timestamp": _RIDE_START + datetime.timedelta(seconds=40), "grade_pct": 20, "power_w": 1000, "cadence_rpm": 100},
+        {"timestamp": _RIDE_START + datetime.timedelta(seconds=41), "grade_pct": 10, "power_w": 200, "cadence_rpm": 0},
+    ]
+    climb = _summarize_climb(records, 0, len(records) - 1, _record_seconds(records))
+
+    assert climb["duration_s"] == 13
+    assert climb["avg_grade_pct"] == 5.8
+    assert climb["max_grade_pct"] == 20
+    assert climb["avg_power_w"] == 100
+    assert climb["avg_cadence_rpm"] == 63
+    assert "avg_hr_bpm" not in climb
 
 
 def test_hr_drift_requires_60_minutes_not_3600_records():
@@ -1443,6 +1862,53 @@ def test_hr_drift_requires_60_minutes_not_3600_records():
     assert _compute_hr_drift(_records_every(3, [row] * 1000)) is None
 
 
+def test_hr_drift_weights_uneven_recording_by_time():
+    first = _records_every(9, [{"power_w": 200, "heart_rate_bpm": 100}] * 400)
+    second = _records_every(
+        1, [{"power_w": 200, "heart_rate_bpm": 120}] * 3600,
+        start=_RIDE_START + datetime.timedelta(hours=1),
+    )
+    drift = _compute_hr_drift(first + second)
+    assert drift["hr_drift_pct"] == -16.7
+    assert drift["interpretation"] == "significant_decoupling"
+
+
+def test_hr_drift_splits_sample_crossing_midpoint():
+    first = _records_every(3, [{"power_w": 200, "heart_rate_bpm": 100}] * 599)
+    crossing = _records_every(
+        10, [{"power_w": 200, "heart_rate_bpm": 100}],
+        start=_RIDE_START + datetime.timedelta(seconds=1797),
+    )
+    second = _records_every(
+        1, [{"power_w": 200, "heart_rate_bpm": 120}] * 1793,
+        start=_RIDE_START + datetime.timedelta(seconds=1807),
+    )
+    drift = _compute_hr_drift(first + crossing + second)
+    # Three seconds of the 10-second sample are in the first half, seven in
+    # the second, which consequently averages 119.922 bpm.
+    assert drift["first_half_power_hr_ratio"] == 2.0
+    assert drift["second_half_power_hr_ratio"] == 1.668
+    assert drift["hr_drift_pct"] == -16.6
+
+
+def test_hr_drift_excludes_missing_samples_and_pause_time():
+    first = _records_every(1, [{"power_w": 200, "heart_rate_bpm": 100}] * 1800)
+    missing = _records_every(
+        1, [{"heart_rate_bpm": 200}] * 200,
+        start=_RIDE_START + datetime.timedelta(seconds=2100),
+    )
+    second = _records_every(
+        1, [{"power_w": 200, "heart_rate_bpm": 120}] * 1800,
+        start=_RIDE_START + datetime.timedelta(seconds=2300),
+    )
+    drift = _compute_hr_drift(first + missing + second)
+    assert drift["hr_drift_pct"] == -16.7
+    assert drift["first_half_power_hr_ratio"] == 2.0
+    assert drift["second_half_power_hr_ratio"] == 1.667
+    # A long pause and invalid samples do not help reach the minimum duration.
+    assert _compute_hr_drift(first + missing) is None
+
+
 def test_grade_analysis_time_uses_record_spacing():
     """time_s per grade bin is elapsed seconds, not a record count."""
     records = _records_every(
@@ -1451,6 +1917,53 @@ def test_grade_analysis_time_uses_record_spacing():
     result = _grade_analysis(records)
     assert result["flat"]["time_s"] == 300
     assert result["gentle"]["time_s"] == 150
+
+
+def test_grade_analysis_averages_are_time_weighted():
+    """Uneven recording intervals do not bias a terrain bin's averages."""
+    records = [
+        {
+            "timestamp": _RIDE_START + datetime.timedelta(seconds=t),
+            "grade_pct": 0.5,
+            "power_w": 100 if t < 10 else 300,
+            "cadence_rpm": 60 if t < 10 else 100,
+            "heart_rate_bpm": 100 if t < 10 else 160,
+        }
+        for t in [0, *range(10, 20)]
+    ]
+    assert _grade_analysis(records)["flat"] == {
+        "time_s": 20,
+        "avg_power_w": 200,
+        "avg_cadence_rpm": 80,
+        "avg_hr_bpm": 130,
+    }
+
+
+def test_grade_analysis_averages_handle_missing_zero_and_pauses():
+    """Each metric has its own duration, pauses are capped, and zero counts."""
+    rows = [
+        (0, 999, 999, 999),  # Duplicate timestamp: no time attributed here.
+        (0, 0, None, 100),
+        (10, 100, 0, None),  # A 20 s gap is a pause, so holds for 1 s.
+        (30, None, 100, 200),
+        (31, 200, 100, 200),
+    ]
+    records = [
+        {
+            "timestamp": _RIDE_START + datetime.timedelta(seconds=t),
+            "grade_pct": 0.5,
+            "power_w": power,
+            "cadence_rpm": cadence,
+            "heart_rate_bpm": hr,
+        }
+        for t, power, cadence, hr in rows
+    ]
+    assert _grade_analysis(records)["flat"] == {
+        "time_s": 13,
+        "avg_power_w": 25,
+        "avg_cadence_rpm": 67,
+        "avg_hr_bpm": 117,
+    }
 
 
 @pytest.mark.asyncio
