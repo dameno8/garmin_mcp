@@ -17,8 +17,11 @@ ADDITIVE_TOOLS = frozenset(
         "add_body_composition",
         "add_gear_to_activity",
         "add_hydration_data",
+        "add_jet_lag_trip",
         "add_weigh_in",
         "add_weigh_in_with_timestamps",
+        "create_calendar_event",
+        "create_calendar_note",
         "create_custom_food",
         "create_manual_activity",
         "create_run_interval_workout",
@@ -51,9 +54,12 @@ ADDITIVE_TOOLS = frozenset(
 DESTRUCTIVE_TOOLS = frozenset(
     {
         "delete_activity",
+        "delete_calendar_event",
+        "delete_calendar_note",
         "delete_course",
         "delete_custom_food",
         "delete_food_log",
+        "delete_jet_lag_trip",
         "delete_weigh_ins",
         "delete_workout",
         "delete_workouts",
@@ -68,11 +74,15 @@ DESTRUCTIVE_TOOLS = frozenset(
         "set_activity_name",
         "set_activity_type",
         "set_heart_rate_zones",
+        "set_power_zones",
         "set_nutrition_daily_settings",
         "set_perceived_effort",
         "unschedule_workout",
         "unschedule_workouts",
+        "update_calendar_event",
+        "update_calendar_note",
         "update_custom_food",
+        "update_jet_lag_trip",
     }
 )
 
@@ -88,6 +98,9 @@ IDEMPOTENT_TOOLS = frozenset(
         "schedule_week",
         "schedule_workout",
         "set_fit_download_dir",
+        "update_calendar_event",
+        "update_calendar_note",
+        "update_jet_lag_trip",
     }
 )
 
@@ -131,6 +144,7 @@ READ_ONLY_TOOLS = frozenset(
         "get_body_battery_events",
         "get_body_composition",
         "get_calendar_events",
+        "get_calendar_notes",
         "get_course_details",
         "get_courses",
         "get_custom_food_serving_units",
@@ -160,6 +174,8 @@ READ_ONLY_TOOLS = frozenset(
         "get_hrv_trend",
         "get_hydration_data",
         "get_inprogress_virtual_challenges",
+        "get_jet_lag_status",
+        "get_jet_lag_trips",
         "get_lactate_threshold",
         "get_lifestyle_logging_data",
         "get_menstrual_calendar_data",
@@ -172,6 +188,7 @@ READ_ONLY_TOOLS = frozenset(
         "get_nutrition_summary_between_dates",
         "get_personal_record",
         "get_power_duration_curve",
+        "get_power_zones",
         "get_pregnancy_summary",
         "get_primary_training_device",
         "get_progress_summary_between_dates",
