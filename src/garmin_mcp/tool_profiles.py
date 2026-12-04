@@ -89,6 +89,12 @@ HEALTH_TOOLS = CORE_TOOLS | frozenset(
         "get_menstrual_calendar_data",
         "get_menstrual_data_for_date",
         "get_pregnancy_summary",
+        # jet_lag
+        "add_jet_lag_trip",
+        "delete_jet_lag_trip",
+        "get_jet_lag_status",
+        "get_jet_lag_trips",
+        "update_jet_lag_trip",
         # health metrics that live in the training module
         "get_fitnessage_data",
         "get_hrv_data",
