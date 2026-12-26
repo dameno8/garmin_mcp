@@ -106,10 +106,9 @@ IDEMPOTENT_TOOLS = frozenset(
 )
 
 
-# This is the only registered tool whose effect is strictly local. All other
-# tools either read from or write to Garmin Connect (including tools that also
-# write a local download file), so they cross an external-world boundary.
-LOCAL_ONLY_TOOLS = frozenset({"set_fit_download_dir"})
+# These tools operate entirely locally; all others cross Garmin's API boundary
+# (including tools that also write a local download file).
+LOCAL_ONLY_TOOLS = frozenset({"set_fit_download_dir", "preview_cycling_workout"})
 
 
 # The explicit read-only set is kept as a complement rather than inferred at
@@ -120,6 +119,7 @@ READ_ONLY_TOOLS = frozenset(
         "validate_workout_structure",
         "count_activities",
         "download_workout",
+        "preview_cycling_workout",
         "get_acclimation",
         "get_activities",
         "get_activities_by_date",
@@ -128,6 +128,7 @@ READ_ONLY_TOOLS = frozenset(
         "get_activity_exercise_sets",
         "get_activity_fit_data",
         "get_activity_fit_messages",
+        "get_activity_resampled_stream",
         "get_activity_gear",
         "get_activity_hr_in_timezones",
         "get_activity_power_in_timezones",
@@ -160,6 +161,8 @@ READ_ONLY_TOOLS = frozenset(
         "get_device_solar_data",
         "get_devices",
         "get_earned_badges",
+        "get_ecg_recording",
+        "get_ecg_recordings",
         "get_endurance_score",
         "get_energy_balance",
         "get_fitnessage_data",
@@ -180,6 +183,7 @@ READ_ONLY_TOOLS = frozenset(
         "get_jet_lag_trips",
         "get_lactate_threshold",
         "get_lifestyle_logging_data",
+        "get_lifestyle_logging_range",
         "get_menstrual_calendar_data",
         "get_menstrual_data_for_date",
         "get_morning_training_readiness",

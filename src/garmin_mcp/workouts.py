@@ -741,6 +741,63 @@ def _curate_workout_details(workout: dict) -> dict:
     return {k: v for k, v in details.items() if v is not None}
 
 
+def _calendar_workouts(
+        start_date: str, end_date: str) -> tuple[list[dict], str | None]:
+    """Return (scheduled workouts from the calendar feed, error text).
+
+    For some accounts Garmin's workoutScheduleSummariesScalar GraphQL
+    query leaves out entries dated today or earlier (#541), while the
+    monthly calendar feed still lists them. Later dates are not read:
+    GraphQL covers them. The feed does not say whether a workout was
+    completed, so its entries carry no "completed" field.
+    """
+    start = datetime.date.fromisoformat(start_date)
+    # One spare day, because the user's date can be ahead of the host's.
+    last_day = datetime.date.today() + datetime.timedelta(days=1)
+    end = min(datetime.date.fromisoformat(end_date), last_day)
+    if start > end:
+        return [], None
+
+    entries = []
+    errors = []
+    seen = set()
+    year, month = start.year, start.month
+    while (year, month) <= (end.year, end.month):
+        try:
+            feed = garmin_client.get_scheduled_workouts(year, month)
+            items = feed.get('calendarItems') if feed else []
+        except Exception as e:
+            # Other months and the GraphQL rows are still worth returning.
+            errors.append(f'{year}-{month:02d}: {e}')
+            items = []
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict) or item.get('itemType') != 'workout':
+                continue
+            day = item.get('date')
+            if not isinstance(day, str) or not start_date <= day <= end_date:
+                continue
+            # A month's feed can include days of the adjacent months.
+            entry_id = item.get('id')
+            if entry_id is not None and entry_id in seen:
+                continue
+            seen.add(entry_id)
+            entry = {
+                'date': day,
+                'scheduled_workout_id': entry_id,
+                'workout_uuid': item.get('workoutUuid'),
+                'workout_id': item.get('workoutId'),
+                'training_plan_id': item.get('trainingPlanId') or None,
+                'name': item.get('title'),
+                'sport': item.get('sportTypeKey'),
+            }
+            entries.append({k: v for k, v in entry.items() if v is not None})
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+
+    if errors:
+        return entries, 'Garmin calendar feed error: ' + '; '.join(errors)
+    return entries, None
+
+
 def _curate_scheduled_workout(scheduled: dict) -> dict:
     """Extract essential scheduled workout information from GraphQL response"""
     # GraphQL response has workout data at top level (not nested)
@@ -792,8 +849,31 @@ def _curate_scheduled_workout(scheduled: dict) -> dict:
     return {k: v for k, v in summary.items() if v is not None}
 
 
-def _is_already_scheduled(workout_id: int, calendar_date: str) -> bool:
-    """Return True if workout_id is already scheduled on calendar_date.
+def _graphql_error_text(result) -> str | None:
+    """Return the error text of a GraphQL response, or None if it has data.
+
+    Garmin can answer HTTP 200 with an "errors" list and "data": null, so an
+    empty result alone does not mean that nothing is scheduled.
+    """
+    if not isinstance(result, dict):
+        return "Garmin returned an unexpected GraphQL response"
+    errors = result.get("errors")
+    if errors:
+        if not isinstance(errors, list):
+            errors = [errors]
+        return "Garmin GraphQL error: " + "; ".join(
+            str(e.get("message") or e) if isinstance(e, dict) else str(e)
+            for e in errors
+        )
+    if not isinstance(result.get("data"), dict):
+        return "Garmin returned a GraphQL response without data"
+    return None
+
+
+def _check_already_scheduled(
+    workout_id: int, calendar_date: str
+) -> tuple[bool, str | None]:
+    """Return (already scheduled, warning if the check could not be completed).
 
     Used to make schedule_workout / schedule_workouts idempotent. The Garmin
     schedule endpoint is not idempotent: a second POST creates a second
@@ -807,23 +887,35 @@ def _is_already_scheduled(workout_id: int, calendar_date: str) -> bool:
                 f'startDate:"{calendar_date}", endDate:"{calendar_date}")}}'
             )
         }
-        result = garmin_client.query_garmin_graphql(query) or {}
-        # GraphQL returns {"data": null} on error, so `result.get("data", {})`
-        # would yield None and the chained .get would crash. Guard with `or {}`.
-        existing = (
-            (result.get("data") or {}).get("workoutScheduleSummariesScalar") or []
-        )
+        result = garmin_client.query_garmin_graphql(query)
+        error = _graphql_error_text(result)
+        data = result.get("data") if isinstance(result, dict) else None
+        existing = (data or {}).get("workoutScheduleSummariesScalar") or []
         for entry in existing:
             if (
                 entry.get("workoutId") == workout_id
                 and entry.get("scheduleDate") == calendar_date
             ):
-                return True
-    except Exception:
-        # If the pre-check itself fails, fall through to the normal POST
-        # path so we don't block a legitimate scheduling attempt.
-        return False
-    return False
+                return True, None
+    except Exception as e:
+        error = str(e)
+    # GraphQL can leave out entries dated today or earlier without an error.
+    try:
+        calendar_rows, calendar_error = _calendar_workouts(
+            calendar_date, calendar_date)
+    except Exception as e:
+        calendar_rows, calendar_error = [], str(e)
+    if any(row.get('workout_id') == workout_id for row in calendar_rows):
+        return True, None
+    error = '; '.join(filter(None, [error, calendar_error]))
+    if not error:
+        return False, None
+    # Do not block a legitimate scheduling attempt when the pre-check fails,
+    # but tell the caller that a duplicate was not ruled out.
+    return False, (
+        f"Could not check for an existing entry ({error}). "
+        "Check the calendar for a duplicate."
+    )
 
 
 def _get_garmin_coach_workouts(calendar_date: str) -> str:
@@ -1087,6 +1179,8 @@ def register_tools(app):
 
         IMPORTANT: Sport type IDs for workouts (different from activity API!):
         - 1 = running, 2 = cycling, 5 = strength_training, 6 = cardio_training, 12 = walking
+        Some watches do not accept walking workouts (reported on a Forerunner 265S). Nothing
+        fails, but the workout never appears on the watch; use running with no target instead.
 
         IMPORTANT: End condition IDs and keys must match Garmin's canonical mapping.
         Garmin treats conditionTypeId as authoritative, so mismatches such as
@@ -1182,6 +1276,8 @@ def register_tools(app):
 
         Creates multiple new workouts in Garmin Connect. Each item in the list
         uses the same structure as upload_workout.
+        Some watches do not accept walking workouts; see the sport type IDs in
+        upload_workout.
 
         IMPORTANT: Step types must use Garmin's DTO format:
         - Use "ExecutableStepDTO" for regular steps (warmup, interval, cooldown, recovery)
@@ -1363,7 +1459,9 @@ def register_tools(app):
         """Get scheduled workouts between two dates with curated summary list
 
         Returns workouts that have been scheduled on the Garmin Connect calendar,
-        including their scheduled dates and completion status.
+        including their scheduled dates and completion status. An entry
+        without a "completed" field has unknown completion: it came from the
+        calendar feed, which does not report it.
 
         Args:
             start_date: Start date in YYYY-MM-DD format
@@ -1378,23 +1476,36 @@ def register_tools(app):
             }
             result = garmin_client.query_garmin_graphql(query)
 
-            if not result or "data" not in result:
-                return "No scheduled workouts found or error querying data."
+            error = _graphql_error_text(result)
+            data = result.get("data") if isinstance(result, dict) else None
+            scheduled = (data or {}).get("workoutScheduleSummariesScalar") or []
+            workouts = [_curate_scheduled_workout(s) for s in scheduled]
 
-            # "data" can be present but explicitly null (GraphQL error response),
-            # which passes the check above; `or {}` stops the chained .get from
-            # crashing on None.
-            scheduled = (result.get("data") or {}).get("workoutScheduleSummariesScalar") or []
+            # Add entries that GraphQL left out. Its own rows win, because
+            # they have more detail.
+            seen = {w.get('scheduled_workout_id') for w in workouts} - {None}
+            calendar_rows, calendar_error = _calendar_workouts(
+                start_date, end_date)
+            workouts += [
+                w
+                for w in calendar_rows
+                if w.get('scheduled_workout_id') not in seen
+            ]
+            error = '; '.join(filter(None, [error, calendar_error]))
 
-            if not scheduled:
+            if error and not workouts:
+                return f"Error retrieving scheduled workouts: {error}"
+            if not workouts:
                 return f"No workouts scheduled between {start_date} and {end_date}."
 
-            # Curate the scheduled workout list
+            workouts.sort(key=lambda w: w.get("date") or "")
             curated = {
-                "count": len(scheduled),
+                "count": len(workouts),
                 "date_range": {"start": start_date, "end": end_date},
-                "scheduled_workouts": [_curate_scheduled_workout(s) for s in scheduled]
+                "scheduled_workouts": workouts,
             }
+            if error:
+                curated["warning"] = f"The list may be incomplete. {error}"
 
             return json.dumps(curated, indent=2)
         except Exception as e:
@@ -1483,7 +1594,10 @@ def register_tools(app):
             }, indent=2)
 
         try:
-            if _is_already_scheduled(workout_id, calendar_date):
+            already_scheduled, check_warning = _check_already_scheduled(
+                workout_id, calendar_date
+            )
+            if already_scheduled:
                 return json.dumps({
                     "status": "success",
                     "workout_id": workout_id,
@@ -1508,6 +1622,8 @@ def register_tools(app):
                 scheduled_id = _schedule_response_id(response)
                 if scheduled_id is not None:
                     entry["scheduled_workout_id"] = scheduled_id
+                if check_warning:
+                    entry["warning"] = check_warning
                 return json.dumps(entry, indent=2)
             else:
                 return json.dumps({
@@ -1606,7 +1722,10 @@ def register_tools(app):
                 # would never match in the pre-check and get double-booked.
                 workout_id = int(workout_id)
 
-                if _is_already_scheduled(workout_id, calendar_date):
+                already_scheduled, check_warning = _check_already_scheduled(
+                    workout_id, calendar_date
+                )
+                if already_scheduled:
                     entry = {
                         "status": "success",
                         "workout_id": workout_id,
@@ -1635,6 +1754,8 @@ def register_tools(app):
                     scheduled_id = _schedule_response_id(response)
                     if scheduled_id is not None:
                         entry["scheduled_workout_id"] = scheduled_id
+                    if check_warning:
+                        entry["warning"] = check_warning
                     if workout_name:
                         entry["workout_name"] = workout_name
                     results.append(entry)

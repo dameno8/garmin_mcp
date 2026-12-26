@@ -78,3 +78,17 @@ def test_skip_last_rest_ignores_non_rest_last_step():
     result = analyze_workout(workout)
     assert result["totals"]["total_rest_s"] == 50
     assert result["totals"]["total_distance_m"] == 400
+
+
+def test_null_segment_pool_length_is_not_flagged():
+    # Garmin returns "poolLength": null on segments of stored workouts
+    # (live: running 1785032779, and swim 1165954963 with 25 yd on the workout).
+    swim_workout = swim()
+    swim_workout["poolLength"] = 25.0
+    swim_workout["workoutSegments"][0]["poolLength"] = None
+    run_workout = {"sportType": {"sportTypeKey": "running"}, "poolLength": None, "workoutSegments": [{
+        "sportType": {"sportTypeKey": "running"}, "poolLength": None, "workoutSteps": [
+            {"stepOrder": 1, "endCondition": {"conditionTypeKey": "time"}, "endConditionValue": 600}]}]}
+    for workout in (swim_workout, run_workout):
+        codes = {x["code"] for x in analyze_workout(workout)["issues"]}
+        assert "SEGMENT_POOL_LENGTH" not in codes

@@ -232,6 +232,10 @@
       "description": "Get power distribution across training zones for an activity."
     },
     {
+      "name": "get_activity_resampled_stream",
+      "description": "Read time-weighted 5s/30s/60s bins from one original FIT activity."
+    },
+    {
       "name": "get_activity_split_summaries",
       "description": "Get split summaries for an activity"
     },
@@ -348,6 +352,14 @@
       "description": "Get earned badges for user"
     },
     {
+      "name": "get_ecg_recording",
+      "description": "Get one ECG App recording: result, recording parameters, optional waveform"
+    },
+    {
+      "name": "get_ecg_recordings",
+      "description": "List ECG App recordings (rhythm result, average HR) in a date range"
+    },
+    {
       "name": "get_endurance_score",
       "description": "Get endurance score data between dates"
     },
@@ -426,6 +438,10 @@
     {
       "name": "get_lifestyle_logging_data",
       "description": "Get lifestyle logging data for a specific date"
+    },
+    {
+      "name": "get_lifestyle_logging_range",
+      "description": "Get compact lifestyle logging entries for a date range"
     },
     {
       "name": "get_menstrual_calendar_data",
@@ -634,6 +650,10 @@
     {
       "name": "log_food",
       "description": "Quick-add a food entry with macro values to the nutrition log"
+    },
+    {
+      "name": "preview_cycling_workout",
+      "description": "Build cycling workout JSON without contacting Garmin or writing anything."
     },
     {
       "name": "push_workout_to_device",
