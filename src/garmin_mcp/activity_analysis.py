@@ -711,6 +711,15 @@ def _serialize_fit_field(field: Any, message: Any = None) -> Dict[str, Any]:
         ):
             value = value / scale
 
+    # fitparse decodes FIT date_time fields as naive UTC datetimes. Label them,
+    # so they can't be read as local time. local_date_time fields
+    # (local_timestamp) are the watch's wall clock and stay unlabeled.
+    if (
+        isinstance(value, datetime.datetime)
+        and value.tzinfo is None
+        and getattr(getattr(field, "type", None), "name", None) == "date_time"
+    ):
+        value = value.replace(tzinfo=datetime.timezone.utc)
     serialized: Dict[str, Any] = {
         "name": _fit_field_name(field, message),
         "value": _json_safe_fit_value(value),
@@ -895,6 +904,20 @@ def _describe_fit_field_alias(
 # are reported by number only.
 _GARMIN_PRODUCT_NAMES = {1570: "tempe", 4536: "fenix 8", 4607: "HRM 600"}
 
+# device_info.device_type is ble_device_type when source_type is
+# bluetooth_low_energy (Garmin FIT SDK profile 21.223). fitparse's profile
+# predates the subfield and leaves the number.
+_FIT_BLE_DEVICE_TYPES = {
+    0: "connected_gps",
+    1: "heart_rate",
+    2: "bike_power",
+    3: "bike_speed_cadence",
+    4: "bike_speed",
+    5: "bike_cadence",
+    6: "footpod",
+    7: "bike_trainer",
+}
+
 # With wrist heart rate off, a fenix 8 rewrote the strap's device_info every
 # 1 to 3 seconds; announcements this close together are one connection.
 _FIT_SENSOR_STREAM_GAP_S = 3
@@ -1049,8 +1072,16 @@ def _summarize_fit_devices(
 
     def sensor_type(values: Dict[str, Any]) -> Any:
         for name in ("antplus_device_type", "ble_device_type", "device_type"):
-            if values.get(name) is not None:
-                return values[name]
+            value = values.get(name)
+            if value is None:
+                continue
+            if (
+                values.get("source_type") == "bluetooth_low_energy"
+                and isinstance(value, int)
+                and not isinstance(value, bool)
+            ):
+                return _FIT_BLE_DEVICE_TYPES.get(value, value)
+            return value
         return None
 
     external = [
@@ -1133,6 +1164,13 @@ def _summarize_fit_devices(
         if "product" in row:
             serials_by_product.setdefault(row["product"], set()).add(
                 row["serial_number"]
+            )
+    for row in sensors:
+        if row["serial_number"] is not None and len(row["device_indexes"]) > 1:
+            notes.append(
+                f"Serial {row['serial_number']} reports on device indexes "
+                f"{', '.join(str(i) for i in row['device_indexes'])} "
+                f"({row['source_type']}/{row['sensor_type']})."
             )
     for serial, sources in sources_by_serial.items():
         if len(sources) > 1:
@@ -2788,6 +2826,70 @@ def register_tools(app):
     """Register all activity analysis tools with the MCP server app"""
 
     @app.tool()
+    async def get_activity_resampled_stream(
+        activity_id: int,
+        fields: list[str] | None = None,
+        resolution: str = "30s",
+        time_basis: str = "active",
+        offset: int = 0,
+        page_size: int = 500,
+        expected_source_sha256: str | None = None,
+    ) -> str:
+        """Read time-weighted 5s/30s/60s bins from one original FIT activity.
+
+        fields: hr (bpm), power (W), speed (m/s), cadence (rpm), temperature (C),
+        grade (%), altitude/distance (m). Default: hr, power, speed. Means use
+        only observed intervals; altitude/distance use the last observed value.
+        Missing values stay absent, never zero-filled. Each bin reports observed
+        seconds per field. Active time excludes explicit FIT timer pauses;
+        elapsed time keeps them as uncovered time. Not a moving-time estimate.
+
+        No value crosses a pause. Gaps over 5s retain only one nominal sample
+        period, with the rest marked missing (a conservative heuristic, not proof
+        of sensor failure). Multi-session activities are refused, not merged.
+        Limit: 32 MiB decompressed FIT, 100k records, 1000 timer events, 7 days.
+
+        Pagination uses BIN offsets, not FIT message offsets. Keep fields,
+        resolution and time_basis unchanged between pages and pass the returned
+        source_sha256 as expected_source_sha256 to reject a changed download.
+        Each page downloads again; no disk cache or Garmin writes are performed.
+        Use get_activity_fit_messages for raw FIT messages and unknown fields.
+        """
+        import asyncio
+        from garmin_mcp import activity_timeline as streams
+
+        try:
+            if activity_id <= 0:
+                raise streams.ActivityStreamsError("invalid_activity_id", "activity_id must be positive")
+            selected = streams.validate_request(
+                fields if fields is not None else ["hr", "power", "speed"],
+                resolution, time_basis, offset, page_size,
+            )
+            if expected_source_sha256 is not None and (
+                len(expected_source_sha256) != 64 or
+                any(c not in "0123456789abcdef" for c in expected_source_sha256)
+            ):
+                raise streams.ActivityStreamsError("invalid_digest", "expected_source_sha256 must be a lowercase SHA-256 hex digest")
+            client = garmin_client
+
+            def read():
+                from garminconnect import Garmin
+                payload = client.download_activity(activity_id, dl_fmt=Garmin.ActivityDownloadFormat.ORIGINAL)
+                if not payload:
+                    raise streams.ActivityStreamsError("no_fit_data", "No FIT data returned for this activity")
+                timeline = streams.decode_fit_timeline(payload)
+                if expected_source_sha256 is not None and timeline.metadata["source_sha256"] != expected_source_sha256:
+                    raise streams.ActivityStreamsError("source_changed", "FIT source changed; restart pagination at offset 0")
+                return streams.stream_response(activity_id, timeline, selected, resolution,
+                                               time_basis, offset=offset, page_size=page_size)
+
+            return json.dumps(await asyncio.to_thread(read), allow_nan=False)
+        except streams.ActivityStreamsError as exc:
+            return json.dumps({"status": "error", "error": {"code": exc.code, "message": str(exc)}})
+        except Exception as exc:
+            return json.dumps({"status": "error", "error": {"code": "read_failed", "message": str(exc)}})
+
+    @app.tool()
     async def get_activity_fit_messages(
         activity_id: Union[int, str],
         message_types: Optional[List[str]] = None,
@@ -3136,6 +3238,7 @@ def register_tools(app):
             season_bests: Dict[str, Any] = {}
             processed = 0
             errors = 0
+            last_error: Optional[Exception] = None
 
             for activity in cycling_activities:
                 act_id = activity.get("activityId")
@@ -3149,7 +3252,7 @@ def register_tools(app):
                         dl_fmt=Garmin.ActivityDownloadFormat.ORIGINAL,
                     )
                     if not fit_bytes:
-                        continue
+                        raise ValueError(f"No FIT data returned for activity {act_id}")
 
                     raw = bytes(fit_bytes)
                     extracted = _extract_fit_bytes(raw)
@@ -3172,12 +3275,18 @@ def register_tools(app):
                                 }
                     processed += 1
 
-                except Exception:
+                except Exception as e:
                     errors += 1
+                    last_error = e
                     continue
 
             if not season_bests:
-                return f"No power data found across {processed} activities."
+                if last_error and not processed:
+                    raise last_error
+                message = f"No power data found across {processed} activities."
+                if errors:
+                    message += f" {errors} more could not be read. Last error: {last_error}"
+                return message
 
             # Order by duration
             ordered = {label: season_bests[label] for label in _PDC_LABELS if label in season_bests}
