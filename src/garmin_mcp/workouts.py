@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import datetime
+from garmin_mcp.workout_analysis import analyze_workout
 from typing import Any, Dict, List, Optional, Union
 
 _DATE_RE = re.compile(r'\d{4}-\d{2}-\d{2}')
@@ -645,6 +646,8 @@ def _curate_workout_step(step: dict) -> dict:
     # Repeat info for repeat steps
     if step.get('type') == 'RepeatGroupDTO':
         curated['repeat_count'] = step.get('numberOfIterations')
+        if step.get('skipLastRestStep'):
+            curated['skip_last_rest'] = True
         nested_steps = step.get('workoutSteps', [])
         if nested_steps:
             curated['steps'] = [_curate_workout_step(s) for s in nested_steps]
@@ -733,7 +736,8 @@ def _curate_workout_details(workout: dict) -> dict:
         details['segments'] = [_curate_workout_segment(seg) for seg in segments]
         details['segment_count'] = len(segments)
 
-    # Remove None values
+    details.update(analyze_workout(workout)["totals"])
+    # Garmin estimated_distance_meters is independent of step distance totals.
     return {k: v for k, v in details.items() if v is not None}
 
 
@@ -981,6 +985,22 @@ def register_tools(app):
             return f"Error retrieving workout: {str(e)}"
 
     @app.tool()
+    async def validate_workout_structure(workout_id: int, expected_distance_m: Optional[float] = None) -> str:
+        """Lint a stored workout without modifying it. Returns JSON issues and step totals.
+
+        expected_distance_m optionally checks the intended distance. Duration is
+        unknown for open steps or distance steps without a pace target. Garmin's
+        estimated_distance_meters is an independent estimate, not a step sum.
+        """
+        try:
+            workout = garmin_client.get_workout_by_id(workout_id)
+            if not workout:
+                return json.dumps({"valid": False, "error": "Workout not found"})
+            return json.dumps(analyze_workout(workout, expected_distance_m), indent=2)
+        except Exception as e:
+            return json.dumps({"valid": False, "error": str(e)})
+
+    @app.tool()
     async def download_workout(workout_id: int) -> str:
         """Download a workout as a FIT file
 
@@ -1021,6 +1041,8 @@ def register_tools(app):
         - stepOrder is one depth-first counter over the whole workout: a repeat
           group takes the next number and its nested steps continue from there
           (group 2, children 3 and 4, cooldown 5). Do not restart at 1 inside a group.
+        - Set "skipLastRestStep": true on a RepeatGroupDTO to drop the rest after its
+          final repetition (Garmin Connect's "Skip last rest" option).
 
         IMPORTANT: Heart rate targets come in two forms:
         - Named zone (e.g. Zone 2): set targetType to "heart.rate.zone" and use "zoneNumber" (1-5).
@@ -1170,6 +1192,8 @@ def register_tools(app):
         - stepOrder is one depth-first counter over the whole workout: a repeat
           group takes the next number and its nested steps continue from there
           (group 2, children 3 and 4, cooldown 5). Do not restart at 1 inside a group.
+        - Set "skipLastRestStep": true on a RepeatGroupDTO to drop the rest after its
+          final repetition (Garmin Connect's "Skip last rest" option).
 
         IMPORTANT: For named heart rate zone targets, use "zoneNumber" (1-5), NOT targetValueOne/targetValueTwo.
         For custom heart-rate ranges, use targetType {"workoutTargetTypeId": 4,

@@ -15,6 +15,7 @@ import datetime
 import gzip
 import io
 import json
+import math
 import os
 import zipfile
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
@@ -202,8 +203,29 @@ _FIT_PROFILE_ADDITIONS = {
 # mappings match a Garmin Connect value; "likely" ones rest on how the field
 # behaves. Both rename the field. "candidate" mappings keep unknown_<n> and
 # are only reported as a candidate_name.
-_FENIX_8_FW_24_13 = {"garmin_product": 4536, "software_version": 24.13}
-_FENIX_8_FW_24_14 = {"garmin_product": 4536, "software_version": 24.14}  # beta
+
+
+def _fit_firmware_label(software_version: Any) -> Optional[str]:
+    """FIT stores firmware x100 (2420), so the decoded 24.2 is fw 24.20."""
+    if isinstance(software_version, (int, float)) and not isinstance(
+        software_version, bool
+    ):
+        return f"{software_version:.2f}"
+    return None
+
+
+def _fenix_8(software_version: float) -> Dict[str, Any]:
+    return {
+        "garmin_product": 4536,
+        "software_version": software_version,
+        "firmware": _fit_firmware_label(software_version),
+    }
+
+
+_FENIX_8_FW_24_13 = _fenix_8(24.13)
+_FENIX_8_FW_24_14 = _fenix_8(24.14)  # beta
+_FENIX_8_FW_24_16 = _fenix_8(24.16)
+_FENIX_8_FW_24_20 = _fenix_8(24.20)
 _FENIX_8_BOTH = [_FENIX_8_FW_24_13, _FENIX_8_FW_24_14]
 
 def _details_match(
@@ -433,6 +455,58 @@ _FIT_OBSERVED_FIELDS = {
     },
 }
 
+
+# Rechecked on 2026-12-08 the same way as above on every fenix 8 activity
+# recorded on fw 24.16 (2026-11-10 to 11-19) and fw 24.20 (11-19 to 12-06):
+# (activities on 24.16, activities on 24.20) where the field was present.
+_FENIX_8_RECHECK_24_16_24_20 = {
+    ("record", 90): (7, 12),
+    ("record", 137): (9, 13),
+    ("record", 138): (9, 13),
+    ("record", 140): (5, 11),
+    ("record", 143): (12, 17),
+    ("record", 146): (7, 11),
+    ("record", 147): (7, 11),
+    ("record", 136): (12, 17),
+    ("record", 144): (12, 17),
+    ("unknown_140", 37): (12, 17),
+    ("unknown_140", 3): (12, 17),
+    ("unknown_140", 38): (12, 17),
+    ("unknown_140", 4): (12, 17),
+    ("unknown_140", 17): (12, 17),
+    ("unknown_140", 20): (12, 17),
+    ("session", 205): (9, 13),
+    ("session", 206): (9, 13),
+    ("session", 207): (9, 13),
+    ("session", 215): (12, 17),
+    ("session", 216): (12, 17),
+}
+for _key, (_on_24_16, _on_24_20) in _FENIX_8_RECHECK_24_16_24_20.items():
+    _spec = _FIT_OBSERVED_FIELDS[_key]
+    _spec["evidence"] += (
+        f" Holds on {_on_24_16} activities on fw 24.16 and {_on_24_20} on "
+        "fw 24.20."
+    )
+    _spec["confirmed_on"] = list(_spec["confirmed_on"]) + [
+        _FENIX_8_FW_24_16,
+        _FENIX_8_FW_24_20,
+    ]
+_FIT_OBSERVED_FIELDS[("record", 136)]["evidence"] += (
+    " On fw 24.20 it equals heart_rate on all 7,406 samples of a run without "
+    "a strap (2026-12-05) and on the first 61 samples of a treadmill run, "
+    "before the strap connected (11-25)."
+)
+_FIT_OBSERVED_FIELDS[("record", 144)]["evidence"] += (
+    " There heart_rate equals it on 94% of samples with a strap on; all but "
+    "one of the rest equal wrist_heart_rate, where the watch used the wrist "
+    "sensor instead (mostly in an activity's first minutes; once for 22 "
+    "minutes, 2026-12-06)."
+)
+_FIT_OBSERVED_FIELDS[("session", 216)]["evidence"] += (
+    " On three fw 24.16 activities the last record body_battery is one "
+    "higher; end minus begin still equals differenceBodyBattery."
+)
+del _key, _on_24_16, _on_24_20, _spec
 
 def _fit_field_spec(field: Any, message: Any) -> Optional[Dict[str, Any]]:
     """Return the newer-profile or observed definition of an unknown field."""
@@ -793,6 +867,7 @@ def _fit_creator_device(fit_messages: List[Any]) -> Optional[Dict[str, Any]]:
             return {
                 "garmin_product": values.get("garmin_product"),
                 "software_version": values.get("software_version"),
+                "firmware": _fit_firmware_label(values.get("software_version")),
             }
     return None
 
@@ -1555,6 +1630,24 @@ def _record_seconds(records: List[Dict]) -> List[int]:
     return [_held_seconds(gap) for gap in _record_gaps_s(records)]
 
 
+def _seconds_by_timestamp(records: List[Dict], timer_stops: List) -> Dict[str, int]:
+    """Seconds covered by the records of each timestamp, at least 1.
+
+    When several records share a timestamp, only the last has its seconds in
+    _record_seconds. A record is not held past a timer stop, so a pause counts
+    as one even if it is shorter than _MAX_RECORD_GAP_S.
+    """
+    seconds = {}
+    for rec, held in zip(records, _record_seconds(records)):
+        if held > 1:
+            start = _parse_fit_timestamp(rec["timestamp"])
+            for stop in timer_stops:
+                if stop and stop >= start:
+                    held = min(held, int((stop - start).total_seconds()))
+        seconds[rec["timestamp"]] = held or 1
+    return seconds
+
+
 # ---------------------------------------------------------------------------
 # Grade derivation (devices that don't write the record `grade` field)
 # ---------------------------------------------------------------------------
@@ -2288,6 +2381,8 @@ def _parse_fit(fit_bytes: bytes, include_records: bool) -> dict:
     records: List[Dict] = []
     # (shift, number of records parsed before it) -- to fill derived grades
     shift_record_counts: List[tuple] = []
+    # When the timer stopped, to tell a short pause from slow sampling
+    timer_stops: List[Optional[datetime.datetime]] = []
     # R-R intervals from the FIT 'hrv' message type, paired with the timestamp
     # of the most recent record message so we can bucket them per lap later.
     # Requires "Log HRV" enabled on the watch AND a chest strap paired.
@@ -2366,6 +2461,8 @@ def _parse_fit(fit_bytes: bytes, include_records: bool) -> dict:
         # ------------------------------------------------------------------
         elif msg_type == "event":
             event_type = _get_field(message, "event")
+            if event_type == "timer" and str(_get_field(message, "event_type")).startswith("stop"):
+                timer_stops.append(_parse_fit_timestamp(_get_field(message, "timestamp")))
             if event_type in ("rear_gear_change", "front_gear_change", "gear_change"):
                 gear_data_raw = _get_field(message, "gear_change_data", "data")
                 timestamp = _get_field(message, "timestamp")
@@ -2570,7 +2667,8 @@ def _parse_fit(fit_bytes: bytes, include_records: bool) -> dict:
     # Raw R-R array only included when include_records=True (can be large).
     # Per-lap average power for activities whose lap message has no native
     # avg_power field (e.g. running with a wrist / Connect IQ power source).
-    # Reuse the same time-window bucketing as HRV, averaging record power_w.
+    # Reuse the same time-window bucketing as HRV, averaging record power_w
+    # over the seconds each record covers.
     if records and any("avg_power_w" not in lap for lap in laps):
         import datetime as _dt2
 
@@ -2582,6 +2680,7 @@ def _parse_fit(fit_bytes: bytes, include_records: bool) -> dict:
             except (ValueError, TypeError):
                 return None
 
+        held_s = _seconds_by_timestamp(records, timer_stops)
         rec_pw = []
         for r in records:
             pw = r.get("power_w")
@@ -2589,7 +2688,7 @@ def _parse_fit(fit_bytes: bytes, include_records: bool) -> dict:
                 continue
             ts_dt = _parse_iso_pw(r.get("timestamp"))
             if ts_dt is not None:
-                rec_pw.append((ts_dt, float(pw)))
+                rec_pw.append((ts_dt, float(pw), held_s[r["timestamp"]]))
 
         if rec_pw:
             for lap in laps:
@@ -2601,7 +2700,7 @@ def _parse_fit(fit_bytes: bytes, include_records: bool) -> dict:
                     continue
                 lap_end = lap_start + _dt2.timedelta(seconds=float(elapsed))
                 vals = []
-                for ts_dt, pw in rec_pw:
+                for ts_dt, pw, held in rec_pw:
                     a, b, t = lap_start, lap_end, ts_dt
                     if a.tzinfo and not t.tzinfo:
                         t = t.replace(tzinfo=a.tzinfo)
@@ -2609,10 +2708,14 @@ def _parse_fit(fit_bytes: bytes, include_records: bool) -> dict:
                         a = a.replace(tzinfo=t.tzinfo)
                         b = b.replace(tzinfo=t.tzinfo)
                     if a <= t < b:
-                        vals.append(pw)
+                        # The last record can be held past the end of the lap,
+                        # which need not fall on a whole second.
+                        inside = math.ceil((b - t).total_seconds())
+                        vals.append((pw, min(held, inside)))
                 if vals:
-                    lap["avg_power_w"] = round(sum(vals) / len(vals))
-                    lap["max_power_w"] = round(max(vals))
+                    total_s = sum(held for _, held in vals)
+                    lap["avg_power_w"] = round(sum(pw * held for pw, held in vals) / total_s)
+                    lap["max_power_w"] = round(max(pw for pw, _ in vals))
 
     # Also compute per-lap HRV by bucketing R-R intervals by timestamp.
     if rr_pairs:
