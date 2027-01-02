@@ -5,9 +5,11 @@ import json
 import re
 from datetime import date
 from typing import Annotated, Any, Dict, List, Literal, Optional
+from zoneinfo import ZoneInfo
 
 from pydantic import Field
 
+from garmin_mcp.request_errors import should_stop
 from garmin_mcp.write_errors import WriteTracker
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -26,6 +28,9 @@ EventSport = Literal[
     "walking",
 ]
 EventPriority = Literal["primary", "supporting", "none"]
+
+# get_calendar_notes sends one request per month and one per note.
+MAX_NOTE_RANGE_DAYS = 366
 
 # The garmin_client will be set by the main file
 garmin_client = None
@@ -57,6 +62,21 @@ def _validate_date(value: str, field: str = "date") -> date:
     if not _DATE_RE.match(value):
         raise ValueError(f"Invalid {field} '{value}': expected YYYY-MM-DD")
     return date.fromisoformat(value)
+
+
+def _require_text(value: Optional[str], message: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(message)
+
+
+def _validate_time_zone(value: str) -> None:
+    try:
+        ZoneInfo(value)
+    except (ValueError, OSError, KeyError):
+        # ZoneInfoNotFoundError is a KeyError; a directory name is an OSError.
+        raise ValueError(
+            f"Invalid time_zone '{value}': expected an IANA timezone such as Europe/Vilnius"
+        ) from None
 
 
 def _month_range(start: date, end: date):
@@ -109,11 +129,31 @@ def _fetch_event_detail(item: Dict[str, Any]) -> Dict[str, Any]:
     else:
         return {}
 
-    try:
-        return _as_dict(garmin_client.connectapi(path))
-    except Exception:
-        # Event-detail availability must not make the calendar list unusable.
-        return {}
+    return _as_dict(garmin_client.connectapi(path))
+
+
+def _curate_events(items: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], int]:
+    """Curate events with their details; also count the details not read.
+
+    Event-detail availability must not make the calendar list unusable, but
+    the caller has to know that a missing goal time may just be unread. After
+    a rate limit or outage the remaining details are not requested.
+    """
+    events = []
+    unread = 0
+    stopped = False
+    for item in items:
+        detail: Dict[str, Any] = {}
+        if stopped:
+            unread += 1
+        else:
+            try:
+                detail = _fetch_event_detail(item)
+            except Exception as e:
+                unread += 1
+                stopped = should_stop(e)
+        events.append(_curate_event(item, detail))
+    return events, unread
 
 
 def _goal_time_seconds(detail: Dict[str, Any]) -> Optional[float]:
@@ -178,6 +218,12 @@ def _apply_event_fields(
     """Set the given fields on a Garmin event object, leaving the rest alone."""
     if date is not None:
         _validate_date(date)
+    if name is not None:
+        _require_text(name, "name must not be empty")
+    if start_time is not None and not _TIME_RE.match(start_time):
+        raise ValueError(f"Invalid start_time '{start_time}': expected HH:MM")
+    if time_zone is not None:
+        _validate_time_zone(time_zone)
     for key, value in (
         ("eventName", name),
         ("date", date),
@@ -203,8 +249,6 @@ def _apply_event_fields(
         time_zone = time_zone or current.get("timeZoneId")
         if not start_time or not time_zone:
             raise ValueError("start_time and time_zone must be set together")
-        if not _TIME_RE.match(start_time):
-            raise ValueError(f"Invalid start_time '{start_time}': expected HH:MM")
         event["eventTimeLocal"] = {"startTimeHhMm": start_time, "timeZoneId": time_zone}
 
     customization = dict(_as_dict(event.get("eventCustomization")))
@@ -262,6 +306,37 @@ def _fetch_note(note_id: int) -> Dict[str, Any]:
     return note
 
 
+def _read_notes(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Return the curated notes behind calendar feed items.
+
+    The feed has the ID, date and title but not the text. When a note itself
+    cannot be read, report those, so one note does not hide the others. After a
+    rate limit or outage, the remaining notes are not requested.
+    """
+    notes = []
+    stop_error = None
+    for item in items:
+        error: Optional[Exception] = stop_error
+        if error is None:
+            try:
+                notes.append(_curate_note(_fetch_note(item["id"])))
+                continue
+            except Exception as e:
+                error = e
+                if should_stop(e):
+                    stop_error = e
+        notes.append(
+            {
+                "note_id": item["id"],
+                "date": item.get("date"),
+                "title": item.get("title"),
+                "text": None,
+                "error": f"Could not read the note text: {error}",
+            }
+        )
+    return notes
+
+
 def _curate_note(note: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "note_id": note.get("id"),
@@ -306,7 +381,8 @@ def register_tools(app):
         time when the organiser published it, and two flags: is_race marks
         the entry as a race rather than a general event, and primary_event
         marks the goal race that an active training plan targets. Goal time
-        comes from a per-event detail request.
+        comes from a per-event detail request; a warning says when some of
+        those could not be read.
 
         Args:
             start_date: Start date in YYYY-MM-DD format
@@ -318,7 +394,7 @@ def register_tools(app):
             if start > end:
                 return "start_date must be on or before end_date."
 
-            events: List[Dict[str, Any]] = []
+            items: List[Dict[str, Any]] = []
             seen = set()
             for year, month in _month_range(start, end):
                 for item in _fetch_month(year, month):
@@ -331,12 +407,19 @@ def register_tools(app):
                     if not isinstance(day, str) or not start_date <= day <= end_date:
                         continue
                     # Multi-month responses can repeat an event at the seams.
-                    key = (item.get("shareableEventUuid"), item.get("title"), day)
+                    # Private events have no UUID; two of them can share a
+                    # title and date, so tell those apart by ID.
+                    key = (
+                        item.get("shareableEventUuid") or item.get("id"),
+                        item.get("title"),
+                        day,
+                    )
                     if key in seen:
                         continue
                     seen.add(key)
-                    events.append(_curate_event(item, _fetch_event_detail(item)))
+                    items.append(item)
 
+            events, unread = _curate_events(items)
             events.sort(key=lambda event: (event["date"], event["title"] or ""))
 
             curated = {
@@ -344,6 +427,11 @@ def register_tools(app):
                 "date_range": {"start": start_date, "end": end_date},
                 "events": events,
             }
+            if unread:
+                curated["warning"] = (
+                    f"Details of {unread} event(s) could not be read, so a goal "
+                    "time may be missing. Try again later."
+                )
             return json.dumps(curated, indent=2, ensure_ascii=False)
         except ValueError as e:
             return str(e)
@@ -509,6 +597,8 @@ def register_tools(app):
     async def get_calendar_notes(start_date: str, end_date: str) -> str:
         """Get the notes on the Garmin Connect calendar between two dates
 
+        Maximum range: 366 days per call.
+
         Args:
             start_date: Start date in YYYY-MM-DD format
             end_date: End date in YYYY-MM-DD format
@@ -518,19 +608,21 @@ def register_tools(app):
             end = _validate_date(end_date, "end_date")
             if start > end:
                 return "start_date must be on or before end_date."
+            days = (end - start).days + 1
+            if days > MAX_NOTE_RANGE_DAYS:
+                return (
+                    f"Date range too large ({days} days). "
+                    f"Maximum is {MAX_NOTE_RANGE_DAYS} days."
+                )
             # Months overlap at the seams, so key the notes by ID.
-            note_ids = {}
+            items = {}
             for year, month in _month_range(start, end):
                 for item in _fetch_month(year, month):
                     if not isinstance(item, dict) or item.get("itemType") != NOTE_ITEM_TYPE:
                         continue
                     if start_date <= (item.get("date") or "") <= end_date:
-                        note_ids[item["id"]] = item["date"]
-            # The calendar feed has only the title, not the text.
-            notes = [
-                _curate_note(_fetch_note(note_id))
-                for note_id in sorted(note_ids, key=note_ids.get)
-            ]
+                        items[item["id"]] = item
+            notes = _read_notes(sorted(items.values(), key=lambda i: i["date"]))
             return json.dumps(
                 {"count": len(notes), "notes": notes}, indent=2, ensure_ascii=False
             )
@@ -551,6 +643,7 @@ def register_tools(app):
         tracker = WriteTracker("create_calendar_note", "Error creating calendar note")
         try:
             _validate_date(date)
+            _require_text(title, "title must not be empty")
             tracker.sending()
             note = garmin_client.create_calendar_note(date, title, text)
             tracker.committed()
@@ -587,6 +680,12 @@ def register_tools(app):
             for key, value in (("date", date), ("noteName", title), ("content", text)):
                 if value is not None:
                     note[key] = value
+            _require_text(
+                note.get("noteName"),
+                "title must not be empty"
+                if title is not None
+                else f"Note {note_id} has no title and cannot be saved without one; pass title too",
+            )
             tracker.sending()
             garmin_client.update_calendar_note(
                 note_id, note["date"], note["noteName"], note.get("content") or ""

@@ -21,6 +21,8 @@ import zipfile
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 from garmin_mcp.activity_management import sanitize_lap_distance
+from garmin_mcp.ids import numeric_id
+from garmin_mcp.request_errors import should_stop
 
 try:
     import fitparse
@@ -3239,8 +3241,9 @@ def register_tools(app):
             processed = 0
             errors = 0
             last_error: Optional[Exception] = None
+            not_attempted = 0
 
-            for activity in cycling_activities:
+            for position, activity in enumerate(cycling_activities, start=1):
                 act_id = activity.get("activityId")
                 act_date = str(activity.get("startTimeLocal", ""))[:10]
                 if not act_id:
@@ -3278,6 +3281,9 @@ def register_tools(app):
                 except Exception as e:
                     errors += 1
                     last_error = e
+                    if should_stop(e):
+                        not_attempted = len(cycling_activities) - position
+                        break
                     continue
 
             if not season_bests:
@@ -3286,6 +3292,8 @@ def register_tools(app):
                 message = f"No power data found across {processed} activities."
                 if errors:
                     message += f" {errors} more could not be read. Last error: {last_error}"
+                if not_attempted:
+                    message += f" Stopped there; {not_attempted} more were not requested."
                 return message
 
             # Order by duration
@@ -3296,13 +3304,20 @@ def register_tools(app):
             if "20min" in ordered:
                 ftp_estimate = round(ordered["20min"]["watts"] * 0.95)
 
-            return json.dumps({
+            result = {
                 "activities_analyzed": processed,
                 "activities_skipped": errors,
                 "ftp_estimate_w": ftp_estimate,
                 "ftp_note": "Estimated as 95% of 20-minute best power",
                 "season_bests": ordered,
-            }, indent=2)
+            }
+            if last_error and should_stop(last_error):
+                result["activities_not_attempted"] = not_attempted
+                result["warning"] = (
+                    f"Incomplete: stopped after an error ({last_error}). "
+                    "Season bests may be missing efforts from the activities not read."
+                )
+            return json.dumps(result, indent=2)
 
         except Exception as e:
             return f"Error computing power duration curve: {str(e)}"
@@ -3364,7 +3379,7 @@ def register_tools(app):
                     ),
                 }, indent=2)
 
-            activity_id = int(activity_id)
+            activity_id = numeric_id(activity_id, "activity_id")
             os.makedirs(download_dir, exist_ok=True)
 
             data = garmin_client.download_activity(
