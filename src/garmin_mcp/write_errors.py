@@ -31,6 +31,8 @@ from garminconnect import (
     GarminConnectTooManyRequestsError,
 )
 
+from garmin_mcp.tool_deadline import ToolDeadlineExceeded
+
 logger = logging.getLogger(__name__)
 
 _MAX_BODY_CHARS = 500
@@ -93,9 +95,11 @@ class WriteTracker:
             return tracker.error(exc)
     """
 
-    def __init__(self, tool, message_prefix):
+    def __init__(self, tool, message_prefix, check_with=None):
         self.tool = tool
         self.message_prefix = message_prefix
+        # Read tool that shows whether an unclear write was applied.
+        self.check_with = check_with
         self.sent = False
         self.done = False
 
@@ -132,6 +136,8 @@ class WriteTracker:
                 return "garmin_request", False
             # Read timeout / connection reset after the request went out.
             return "garmin_request", "unknown"
+        if isinstance(exc, ToolDeadlineExceeded) and not exc.sent:
+            return "garmin_request", False
         if isinstance(exc, TimeoutError):
             return "garmin_request", "unknown" if self.sent else False
         if isinstance(
@@ -165,8 +171,9 @@ class WriteTracker:
             "correlation_id": correlation_id,
         }
         if committed == "unknown":
+            check = f"Use {self.check_with} to check" if self.check_with else "Check"
             result["hint"] = (
-                "The request may have reached Garmin before failing. Check "
+                f"The request may have reached Garmin before failing. {check} "
                 "whether the change was applied before retrying, to avoid a "
                 "duplicate."
             )
